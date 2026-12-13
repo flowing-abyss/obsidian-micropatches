@@ -4,6 +4,7 @@ import type { Patch, PatchContext, PatchHandle } from "../patch";
 const INDICATOR_CLASS = "micropatches-backlinks-default-filter";
 const INDICATOR_DOT_CLASS = "micropatches-backlinks-default-filter-dot";
 const OVERRIDDEN_CLASS = "is-overridden";
+const SEARCH_ICON = "lucide-search";
 
 const SORT_OPTIONS = {
   alphabetical: "File name (A to Z)",
@@ -43,7 +44,10 @@ interface BacklinksController {
   sortOrder: string;
   unlinkedCollapsed: boolean;
   searchQuery?: { query?: string } | null;
-  showSearchButtonEl: HTMLElement;
+  /** Obsidian 1.15 and earlier. */
+  showSearchButtonEl?: unknown;
+  /** Obsidian 1.16 and later keep header buttons in a map keyed by their action. */
+  headerDom?: { actions?: { buttons?: unknown } } | null;
   searchComponent: SearchComponentInternal;
   setCollapseAll(value: boolean): void;
   setExtraContext(value: boolean): void;
@@ -58,6 +62,16 @@ interface LeafViewWithBacklinks {
   containerEl?: HTMLElement;
 }
 
+interface HeaderAction {
+  icon?: string | (() => string);
+}
+
+interface SearchIndicator {
+  buttonEl: HTMLElement;
+  dotEl: HTMLElement;
+  originalTooltip: string;
+}
+
 interface ManagedController {
   controller: BacklinksController;
   search: SearchComponentInternal;
@@ -67,8 +81,7 @@ interface ManagedController {
   originalChangeCallback: SearchComponentInternal["changeCallback"];
   hadOwnChangeCallback: boolean;
   patchedChangeCallback: (value: string) => void;
-  originalSearchTooltip: string;
-  indicatorEl: HTMLElement;
+  indicator: SearchIndicator | null;
   searchTimer: number | null;
   lastFilePath: string | null | undefined;
   hiddenDefaultActive: boolean;
@@ -87,16 +100,41 @@ export function isBacklinksController(value: unknown): value is BacklinksControl
     typeof candidate.setSortOrder === "function" &&
     typeof candidate.setUnlinkedCollapsed === "function" &&
     typeof candidate.updateSearch === "function" &&
-    candidate.showSearchButtonEl != null &&
-    typeof candidate.showSearchButtonEl.toggleClass === "function" &&
-    typeof candidate.showSearchButtonEl.createSpan === "function" &&
-    typeof candidate.showSearchButtonEl.getAttribute === "function" &&
-    typeof candidate.showSearchButtonEl.removeClass === "function" &&
     typeof search?.getValue === "function" &&
     typeof search.setValue === "function" &&
     typeof win?.setTimeout === "function" &&
     typeof win.clearTimeout === "function"
   );
+}
+
+function isSearchButton(value: unknown): value is HTMLElement {
+  if (typeof value !== "object" || value === null) return false;
+  const el = value as Partial<HTMLElement>;
+  return (
+    typeof el.toggleClass === "function" &&
+    typeof el.createSpan === "function" &&
+    typeof el.getAttribute === "function" &&
+    typeof el.removeClass === "function"
+  );
+}
+
+/**
+ * Finds the "Show search filter" button that carries the default filter
+ * indicator. The indicator is optional: without the button, display defaults
+ * and the default filter still apply.
+ */
+export function findSearchButton(
+  controller: Pick<BacklinksController, "showSearchButtonEl" | "headerDom">,
+): HTMLElement | null {
+  if (isSearchButton(controller.showSearchButtonEl)) return controller.showSearchButtonEl;
+  const buttons = controller.headerDom?.actions?.buttons;
+  if (!(buttons instanceof Map)) return null;
+  for (const [action, button] of buttons as Map<unknown, unknown>) {
+    const icon = (action as HeaderAction | null)?.icon;
+    const el = (button as { el?: unknown } | null)?.el;
+    if ((typeof icon === "function" ? icon() : icon) === SEARCH_ICON && isSearchButton(el)) return el;
+  }
+  return null;
 }
 
 export function normalizedSortOrder(value: string): SortOrder {
@@ -159,22 +197,24 @@ export const backlinksDefaults: Patch = {
     };
 
     const updateIndicator = (record: ManagedController): void => {
+      if (record.indicator === null) return;
+      const { buttonEl, dotEl, originalTooltip } = record.indicator;
       const hasDefault = getConfig().defaultFilter.length > 0;
       const overridden = record.search.getValue().length > 0;
-      record.controller.showSearchButtonEl.toggleClass(INDICATOR_CLASS, hasDefault);
-      record.controller.showSearchButtonEl.toggleClass(OVERRIDDEN_CLASS, hasDefault && overridden);
-      record.indicatorEl.toggle(hasDefault);
+      buttonEl.toggleClass(INDICATOR_CLASS, hasDefault);
+      buttonEl.toggleClass(OVERRIDDEN_CLASS, hasDefault && overridden);
+      dotEl.toggle(hasDefault);
 
       if (hasDefault) {
         setTooltip(
-          record.controller.showSearchButtonEl,
+          buttonEl,
           tooltipWithStatus(
-            record.originalSearchTooltip,
+            originalTooltip,
             overridden ? "Default filter overridden" : "Default filter set in Micropatches",
           ),
         );
       } else {
-        setTooltip(record.controller.showSearchButtonEl, record.originalSearchTooltip);
+        setTooltip(buttonEl, originalTooltip);
       }
     };
 
@@ -268,16 +308,24 @@ export const backlinksDefaults: Patch = {
           delete (record.search as unknown as Record<string, unknown>)["changeCallback"];
         }
       }
-      record.controller.showSearchButtonEl.removeClass(INDICATOR_CLASS, OVERRIDDEN_CLASS);
-      setTooltip(record.controller.showSearchButtonEl, record.originalSearchTooltip);
-      record.indicatorEl.remove();
+      if (record.indicator !== null) {
+        const { buttonEl, dotEl, originalTooltip } = record.indicator;
+        buttonEl.removeClass(INDICATOR_CLASS, OVERRIDDEN_CLASS);
+        setTooltip(buttonEl, originalTooltip);
+        dotEl.remove();
+      }
       managed.delete(record.controller);
     };
 
     const attach = (controller: BacklinksController): ManagedController => {
       const search = controller.searchComponent;
-      const indicatorEl = controller.showSearchButtonEl.createSpan({ cls: INDICATOR_DOT_CLASS });
-      indicatorEl.setAttribute("aria-hidden", "true");
+      const buttonEl = findSearchButton(controller);
+      let indicator: SearchIndicator | null = null;
+      if (buttonEl !== null) {
+        const dotEl = buttonEl.createSpan({ cls: INDICATOR_DOT_CLASS });
+        dotEl.setAttribute("aria-hidden", "true");
+        indicator = { buttonEl, dotEl, originalTooltip: buttonEl.getAttribute("aria-label") ?? "Show search filter" };
+      }
 
       const originalUpdateSearch = controller.updateSearch;
       const originalChangeCallback = search.changeCallback;
@@ -310,8 +358,7 @@ export const backlinksDefaults: Patch = {
         originalChangeCallback,
         hadOwnChangeCallback: Object.prototype.hasOwnProperty.call(search, "changeCallback"),
         patchedChangeCallback,
-        originalSearchTooltip: controller.showSearchButtonEl.getAttribute("aria-label") ?? "Show search filter",
-        indicatorEl,
+        indicator,
         searchTimer: null,
         lastFilePath: undefined,
         hiddenDefaultActive: false,
