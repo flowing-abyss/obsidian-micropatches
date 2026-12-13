@@ -2,7 +2,7 @@ import type { PluginManifest } from "obsidian";
 import { App, Notice, Plugin, type WorkspaceLeaf } from "obsidian-test-mocks/obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import type { PatchHandle } from "../patch";
-import { backlinksDefaults, isBacklinksController, normalizedSortOrder } from "./backlinks-defaults";
+import { backlinksDefaults, findSearchButton, isBacklinksController, normalizedSortOrder } from "./backlinks-defaults";
 
 // Obsidian's setTooltip stores the text in aria-label; the mock's does nothing.
 vi.mock("obsidian", async () => ({
@@ -37,7 +37,8 @@ interface FakeSearch {
 interface FakeController {
   file: { path: string } | null;
   searchQuery: { query: string } | null;
-  showSearchButtonEl: HTMLElement;
+  showSearchButtonEl?: unknown;
+  headerDom?: { actions: { buttons: Map<unknown, unknown> } };
   searchComponent: FakeSearch;
   setCollapseAll: Mock<(value: boolean) => void>;
   setExtraContext: Mock<(value: boolean) => void>;
@@ -81,6 +82,19 @@ function fakeController(path = "a.md", tooltip: string | null = "Show search fil
     updateSearch: native,
   };
   return { controller, native, search, button: showSearchButtonEl };
+}
+
+// Obsidian 1.16 dropped showSearchButtonEl and keeps header buttons in a map keyed by their action.
+function moveButtonToHeaderActions(controller: FakeController, button: HTMLElement): void {
+  Reflect.deleteProperty(controller, "showSearchButtonEl");
+  controller.headerDom = {
+    actions: {
+      buttons: new Map<unknown, unknown>([
+        [{ icon: () => "lucide-list" }, { el: createDiv(), owned: false }],
+        [{ icon: () => "lucide-search" }, { el: button, owned: false }],
+      ]),
+    },
+  };
 }
 
 function typeQuery(search: FakeSearch, value: string): void {
@@ -130,6 +144,12 @@ describe("isBacklinksController", () => {
     expect(isBacklinksController(fakeController().controller)).toBe(true);
   });
 
+  it("accepts a controller without a search button", () => {
+    const { controller } = fakeController();
+    Reflect.deleteProperty(controller, "showSearchButtonEl");
+    expect(isBacklinksController(controller)).toBe(true);
+  });
+
   it("rejects non-objects", () => {
     for (const value of [null, undefined, "backlinks", 1]) expect(isBacklinksController(value)).toBe(false);
   });
@@ -141,8 +161,6 @@ describe("isBacklinksController", () => {
       (c) => Reflect.deleteProperty(c, "setSortOrder"),
       (c) => Reflect.deleteProperty(c, "setUnlinkedCollapsed"),
       (c) => Reflect.deleteProperty(c, "updateSearch"),
-      (c) => Reflect.deleteProperty(c, "showSearchButtonEl"),
-      (c) => Object.assign(c, { showSearchButtonEl: {} }),
       (c) => Reflect.deleteProperty(c, "searchComponent"),
       (c) => Reflect.deleteProperty(c.searchComponent, "getValue"),
       (c) => Reflect.deleteProperty(c.searchComponent, "setValue"),
@@ -155,6 +173,41 @@ describe("isBacklinksController", () => {
       const { controller } = fakeController();
       breakController(controller);
       expect(isBacklinksController(controller), `breaker ${index}`).toBe(false);
+    }
+  });
+});
+
+describe("findSearchButton", () => {
+  it("finds the button on Obsidian 1.15 and earlier", () => {
+    const { controller, button } = fakeController();
+    expect(findSearchButton(controller)).toBe(button);
+  });
+
+  it("finds the button among Obsidian 1.16 header actions", () => {
+    const { controller, button } = fakeController();
+    moveButtonToHeaderActions(controller, button);
+    expect(findSearchButton(controller)).toBe(button);
+  });
+
+  it("returns null without a usable button", () => {
+    const breakers: Array<(controller: FakeController) => void> = [
+      (c) => Reflect.deleteProperty(c, "showSearchButtonEl"),
+      (c) => Object.assign(c, { showSearchButtonEl: {} }),
+      (c) => Object.assign(c, { showSearchButtonEl: undefined, headerDom: null }),
+      (c) => Object.assign(c, { showSearchButtonEl: undefined, headerDom: { actions: { buttons: [] } } }),
+      (c) => {
+        moveButtonToHeaderActions(c, createDiv());
+        c.headerDom?.actions.buttons.clear();
+      },
+      (c) => {
+        moveButtonToHeaderActions(c, createDiv());
+        c.headerDom = { actions: { buttons: new Map([[{ icon: "lucide-search" }, { el: {} }]]) } };
+      },
+    ];
+    for (const [index, breakController] of breakers.entries()) {
+      const { controller } = fakeController();
+      breakController(controller);
+      expect(findSearchButton(controller), `breaker ${index}`).toBeNull();
     }
   });
 });
@@ -199,6 +252,37 @@ describe("Backlinks defaults", () => {
     rescan();
     expect(controller.setSortOrder).toHaveBeenCalledTimes(2);
     handle.cleanup();
+  });
+
+  it("applies defaults to Obsidian 1.16 Backlinks and marks their search button", () => {
+    const { controller, button } = fakeController();
+    moveButtonToHeaderActions(controller, button);
+    const { handle } = setup({ collapseResults: true, defaultFilter: "-path:Diary" }, [{ backlink: controller }]);
+
+    expect(controller.setCollapseAll).toHaveBeenCalledExactlyOnceWith(true);
+    expect(controller.searchQuery).toEqual({ query: "-path:Diary" });
+    expect(button.hasClass(INDICATOR)).toBe(true);
+    expect(button.getAttribute("aria-label")).toBe("Show search filter. Default filter set in Micropatches");
+
+    handle.cleanup();
+    expect(button.querySelector(DOT)).toBeNull();
+    expect(button.hasClass(INDICATOR)).toBe(false);
+    expect(button.getAttribute("aria-label")).toBe("Show search filter");
+  });
+
+  it("applies defaults when no search button can be found", () => {
+    const { controller, native } = fakeController();
+    Reflect.deleteProperty(controller, "showSearchButtonEl");
+    const config = { collapseResults: true, defaultFilter: "-path:Diary" };
+    const { handle, configure } = setup(config, [{ backlink: controller }]);
+
+    expect(controller.setCollapseAll).toHaveBeenCalledExactlyOnceWith(true);
+    expect(controller.searchQuery).toEqual({ query: "-path:Diary" });
+    configure("collapseResults", false);
+    expect(controller.setCollapseAll).toHaveBeenLastCalledWith(false);
+
+    handle.cleanup();
+    expect(controller.updateSearch).toBe(native);
   });
 
   it("falls back to defaults for malformed settings", () => {
