@@ -1,4 +1,4 @@
-import { Notice, setTooltip, type Plugin, type SearchComponent, type SettingGroupItem } from "obsidian";
+import { MarkdownView, Notice, setTooltip, type Plugin, type SearchComponent, type SettingGroupItem } from "obsidian";
 import type { Patch, PatchContext, PatchHandle } from "../patch";
 
 const INDICATOR_CLASS = "micropatches-backlinks-default-filter";
@@ -49,28 +49,64 @@ interface BacklinksController {
   /** Obsidian 1.16 and later keep header buttons in a map keyed by their action. */
   headerDom?: { actions?: { buttons?: unknown } } | null;
   searchComponent: SearchComponentInternal;
+  /** The linked and unlinked mentions result lists. */
+  backlinkDom?: unknown;
+  unlinkedDom?: unknown;
   setCollapseAll(value: boolean): void;
   setExtraContext(value: boolean): void;
   setSortOrder(value: string): void;
   setUnlinkedCollapsed(value: boolean, animate: boolean): void | Promise<void>;
   updateSearch: () => void;
+  /** Starts the searches for the controller's current file. */
+  update?: () => void;
+}
+
+interface ResultList {
+  collapseAll: boolean;
+  setCollapseAll(value: boolean): void;
 }
 
 interface LeafViewWithBacklinks {
   backlink?: unknown;
   backlinks?: unknown;
-  containerEl?: HTMLElement;
 }
 
 interface HeaderAction {
-  icon?: string | (() => string);
+  icon?: () => string;
+  title?: () => string;
+}
+
+interface HeaderButton {
+  el?: unknown;
+}
+
+interface SearchButton {
+  el: HTMLElement;
+  /** Obsidian 1.16 and later: the header action whose title each header redraw applies to the button. */
+  action: HeaderAction | null;
+}
+
+/** A header action whose title is wrapped so header redraws keep the default filter status. */
+interface WrappedTitle {
+  action: HeaderAction;
+  original: () => string;
+  hadOwn: boolean;
+  patched: () => string;
 }
 
 interface SearchIndicator {
   buttonEl: HTMLElement;
   dotEl: HTMLElement;
   originalTooltip: string;
+  title: WrappedTitle | null;
 }
+
+const STATUS_TEXT = {
+  set: "Default filter set in Micropatches",
+  overridden: "Default filter overridden",
+} as const;
+
+type FilterStatus = keyof typeof STATUS_TEXT;
 
 interface ManagedController {
   controller: BacklinksController;
@@ -78,6 +114,9 @@ interface ManagedController {
   originalUpdateSearch: () => void;
   hadOwnUpdateSearch: boolean;
   patchedUpdateSearch: () => void;
+  originalUpdate: (() => void) | undefined;
+  hadOwnUpdate: boolean;
+  patchedUpdate: () => void;
   originalChangeCallback: SearchComponentInternal["changeCallback"];
   hadOwnChangeCallback: boolean;
   patchedChangeCallback: (value: string) => void;
@@ -107,7 +146,13 @@ export function isBacklinksController(value: unknown): value is BacklinksControl
   );
 }
 
-function isSearchButton(value: unknown): value is HTMLElement {
+function isResultList(value: unknown): value is ResultList {
+  if (typeof value !== "object" || value === null) return false;
+  const list = value as Partial<ResultList>;
+  return typeof list.collapseAll === "boolean" && typeof list.setCollapseAll === "function";
+}
+
+function canHostIndicator(value: unknown): value is HTMLElement {
   if (typeof value !== "object" || value === null) return false;
   const el = value as Partial<HTMLElement>;
   return (
@@ -121,18 +166,22 @@ function isSearchButton(value: unknown): value is HTMLElement {
 /**
  * Finds the "Show search filter" button that carries the default filter
  * indicator. The indicator is optional: without the button, display defaults
- * and the default filter still apply.
+ * and the default filter still apply. On Obsidian 1.16 the button is the header
+ * action whose icon is `lucide-search`, which, unlike its title, is not
+ * translated.
  */
 export function findSearchButton(
   controller: Pick<BacklinksController, "showSearchButtonEl" | "headerDom">,
-): HTMLElement | null {
-  if (isSearchButton(controller.showSearchButtonEl)) return controller.showSearchButtonEl;
+): SearchButton | null {
+  if (canHostIndicator(controller.showSearchButtonEl)) return { el: controller.showSearchButtonEl, action: null };
   const buttons = controller.headerDom?.actions?.buttons;
   if (!(buttons instanceof Map)) return null;
-  for (const [action, button] of buttons as Map<unknown, unknown>) {
-    const icon = (action as HeaderAction | null)?.icon;
-    const el = (button as { el?: unknown } | null)?.el;
-    if ((typeof icon === "function" ? icon() : icon) === SEARCH_ICON && isSearchButton(el)) return el;
+  for (const [key, button] of buttons as Map<unknown, unknown>) {
+    const action = key as HeaderAction | null;
+    const el = (button as HeaderButton | null)?.el;
+    if (typeof action?.icon === "function" && action.icon() === SEARCH_ICON && canHostIndicator(el)) {
+      return { el, action };
+    }
   }
   return null;
 }
@@ -189,33 +238,28 @@ export const backlinksDefaults: Patch = {
       console.error(`Micropatches (backlinks-defaults): ${operation} failed`, error);
     };
 
-    const tooltipWithStatus = (base: string, status: string): string => {
+    /** The default filter's status on a Backlinks view, or null when no default filter is set. */
+    const filterStatus = (record: ManagedController): FilterStatus | null => {
+      if (getConfig().defaultFilter.length === 0) return null;
+      return record.search.getValue().length > 0 ? "overridden" : "set";
+    };
+
+    const tooltipWithStatus = (base: string, status: FilterStatus | null): string => {
+      if (status === null) return base;
       // Trailing periods and spaces go; a loop, as /[.\s]+$/ backtracks.
       let end = base.length;
       while (end > 0 && /[.\s]/u.test(base.charAt(end - 1))) end--;
-      return `${base.slice(0, end)}. ${status}`;
+      return `${base.slice(0, end)}. ${STATUS_TEXT[status]}`;
     };
 
     const updateIndicator = (record: ManagedController): void => {
       if (record.indicator === null) return;
       const { buttonEl, dotEl, originalTooltip } = record.indicator;
-      const hasDefault = getConfig().defaultFilter.length > 0;
-      const overridden = record.search.getValue().length > 0;
-      buttonEl.toggleClass(INDICATOR_CLASS, hasDefault);
-      buttonEl.toggleClass(OVERRIDDEN_CLASS, hasDefault && overridden);
-      dotEl.toggle(hasDefault);
-
-      if (hasDefault) {
-        setTooltip(
-          buttonEl,
-          tooltipWithStatus(
-            originalTooltip,
-            overridden ? "Default filter overridden" : "Default filter set in Micropatches",
-          ),
-        );
-      } else {
-        setTooltip(buttonEl, originalTooltip);
-      }
+      const status = filterStatus(record);
+      buttonEl.toggleClass(INDICATOR_CLASS, status !== null);
+      buttonEl.toggleClass(OVERRIDDEN_CLASS, status === "overridden");
+      dotEl.toggle(status !== null);
+      setTooltip(buttonEl, tooltipWithStatus(originalTooltip, status));
     };
 
     const clearSearchTimer = (record: ManagedController): void => {
@@ -281,24 +325,45 @@ export const backlinksDefaults: Patch = {
     const applyDisplayDefaults = (controller: BacklinksController): void => {
       const config = getConfig();
       controller.setCollapseAll(config.collapseResults);
+      // The section skips this when its own flag already matches, but
+      // Mod+clicking a result's fold arrow changes only that list's flag.
+      for (const list of [controller.backlinkDom, controller.unlinkedDom]) {
+        if (isResultList(list) && list.collapseAll !== config.collapseResults) {
+          list.setCollapseAll(config.collapseResults);
+        }
+      }
       controller.setExtraContext(config.showMoreContext);
       controller.setSortOrder(config.sortOrder);
       setUnlinkedExpanded(controller, config.expandUnlinked);
     };
 
-    const detach = (record: ManagedController): void => {
-      clearSearchTimer(record);
-      // Flush a pending visible query, or clear the hidden default, before
-      // restoring Obsidian's own handlers.
-      if (record.hiddenDefaultActive || record.search.getValue() !== (record.controller.searchQuery?.query ?? "")) {
-        runNativeSearch(record);
-      }
+    /** Applies display defaults once per file. Returns whether the file changed. */
+    const applyFileDefaults = (record: ManagedController): boolean => {
+      const filePath = controllerFilePath(record.controller);
+      if (record.lastFilePath === filePath) return false;
+      record.lastFilePath = filePath;
+      applyDisplayDefaults(record.controller);
+      return true;
+    };
 
+    /**
+     * Restores Obsidian's own handlers and title, removes the indicator and
+     * forgets the controller, without running a search.
+     */
+    const release = (record: ManagedController): void => {
+      clearSearchTimer(record);
       if (record.controller.updateSearch === record.patchedUpdateSearch) {
         if (record.hadOwnUpdateSearch) {
           record.controller.updateSearch = record.originalUpdateSearch;
         } else {
           delete (record.controller as unknown as Record<string, unknown>)["updateSearch"];
+        }
+      }
+      if (record.originalUpdate !== undefined && record.controller.update === record.patchedUpdate) {
+        if (record.hadOwnUpdate) {
+          record.controller.update = record.originalUpdate;
+        } else {
+          delete record.controller.update;
         }
       }
       if (record.search.changeCallback === record.patchedChangeCallback) {
@@ -309,7 +374,14 @@ export const backlinksDefaults: Patch = {
         }
       }
       if (record.indicator !== null) {
-        const { buttonEl, dotEl, originalTooltip } = record.indicator;
+        const { buttonEl, dotEl, originalTooltip, title } = record.indicator;
+        if (title !== null && title.action.title === title.patched) {
+          if (title.hadOwn) {
+            title.action.title = title.original;
+          } else {
+            delete title.action.title;
+          }
+        }
         buttonEl.removeClass(INDICATOR_CLASS, OVERRIDDEN_CLASS);
         setTooltip(buttonEl, originalTooltip);
         dotEl.remove();
@@ -317,17 +389,50 @@ export const backlinksDefaults: Patch = {
       managed.delete(record.controller);
     };
 
+    /** Releases a controller that stays on screen, leaving Obsidian's own results in it. */
+    const detach = (record: ManagedController): void => {
+      // Flush a pending visible query, or clear the hidden default, before
+      // restoring Obsidian's own handlers.
+      if (record.hiddenDefaultActive || record.search.getValue() !== (record.controller.searchQuery?.query ?? "")) {
+        runNativeSearch(record);
+      }
+      release(record);
+    };
+
     const attach = (controller: BacklinksController): ManagedController => {
       const search = controller.searchComponent;
-      const buttonEl = findSearchButton(controller);
+      const searchButton = findSearchButton(controller);
       let indicator: SearchIndicator | null = null;
-      if (buttonEl !== null) {
+      if (searchButton !== null) {
+        const { el: buttonEl, action } = searchButton;
         const dotEl = buttonEl.createSpan({ cls: INDICATOR_DOT_CLASS });
         dotEl.setAttribute("aria-hidden", "true");
-        indicator = { buttonEl, dotEl, originalTooltip: buttonEl.getAttribute("aria-label") ?? "Show search filter" };
+        // Each Obsidian 1.16 header redraw applies the action's title to the
+        // button, so the title carries the status too.
+        const originalTitle = action?.title;
+        const title: WrappedTitle | null =
+          action === null || typeof originalTitle !== "function"
+            ? null
+            : {
+                action,
+                original: originalTitle,
+                hadOwn: Object.prototype.hasOwnProperty.call(action, "title"),
+                patched: (): string => {
+                  const base = originalTitle.call(action);
+                  if (disposed || !ctx.isEnabled() || managed.get(controller) !== record) return base;
+                  return tooltipWithStatus(base, filterStatus(record));
+                },
+              };
+        indicator = {
+          buttonEl,
+          dotEl,
+          originalTooltip: buttonEl.getAttribute("aria-label") ?? "Show search filter",
+          title,
+        };
       }
 
       const originalUpdateSearch = controller.updateSearch;
+      const originalUpdate = controller.update;
       const originalChangeCallback = search.changeCallback;
       const patchedUpdateSearch = (): void => {
         if (disposed || !ctx.isEnabled() || managed.get(controller) !== record) {
@@ -335,6 +440,18 @@ export const backlinksDefaults: Patch = {
           return;
         }
         runEffectiveSearch(record);
+      };
+      // Obsidian starts a new file's searches in update(), so its defaults,
+      // such as a collapsed Unlinked mentions section, apply first.
+      const patchedUpdate = (): void => {
+        if (!disposed && ctx.isEnabled() && managed.get(controller) === record) {
+          try {
+            applyFileDefaults(record);
+          } catch (error) {
+            reportInternalError("applying Backlinks defaults", error);
+          }
+        }
+        originalUpdate?.call(controller);
       };
       const patchedChangeCallback = (value: string): void => {
         if (disposed || !ctx.isEnabled() || managed.get(controller) !== record) {
@@ -355,6 +472,9 @@ export const backlinksDefaults: Patch = {
         originalUpdateSearch,
         hadOwnUpdateSearch: Object.prototype.hasOwnProperty.call(controller, "updateSearch"),
         patchedUpdateSearch,
+        originalUpdate,
+        hadOwnUpdate: Object.prototype.hasOwnProperty.call(controller, "update"),
+        patchedUpdate,
         originalChangeCallback,
         hadOwnChangeCallback: Object.prototype.hasOwnProperty.call(search, "changeCallback"),
         patchedChangeCallback,
@@ -366,7 +486,9 @@ export const backlinksDefaults: Patch = {
       };
 
       controller.updateSearch = patchedUpdateSearch;
+      if (typeof originalUpdate === "function") controller.update = patchedUpdate;
       search.changeCallback = patchedChangeCallback;
+      if (indicator?.title) indicator.title.action.title = indicator.title.patched;
       managed.set(controller, record);
       updateIndicator(record);
       return record;
@@ -377,11 +499,7 @@ export const backlinksDefaults: Patch = {
       seen.add(value);
       try {
         const record = managed.get(value) ?? attach(value);
-        const filePath = controllerFilePath(value);
-        if (record.lastFilePath === filePath) return;
-        record.lastFilePath = filePath;
-        applyDisplayDefaults(value);
-        runEffectiveSearch(record);
+        if (applyFileDefaults(record)) runEffectiveSearch(record);
       } catch (error) {
         reportInternalError("attaching to a Backlinks view", error);
       }
@@ -403,19 +521,22 @@ export const backlinksDefaults: Patch = {
       const seenRoots = new Set<HTMLElement>();
 
       plugin.app.workspace.iterateAllLeaves((leaf) => {
-        const view = leaf.view as unknown as LeafViewWithBacklinks;
-        if (view.containerEl !== undefined) {
-          for (const root of Array.from(view.containerEl.querySelectorAll<HTMLElement>(".embedded-backlinks"))) {
+        // Only Markdown views hold Backlinks in document.
+        if (leaf.view instanceof MarkdownView) {
+          for (const root of Array.from(leaf.view.containerEl.querySelectorAll<HTMLElement>(".embedded-backlinks"))) {
             seenRoots.add(root);
             observeEmbeddedRoot(root);
           }
         }
+        const view = leaf.view as unknown as LeafViewWithBacklinks;
         visitController(view.backlink, seenControllers);
         visitController(view.backlinks, seenControllers);
       });
 
+      // A controller that left the workspace shows nothing, so it needs no
+      // search to restore Obsidian's own results.
       for (const record of Array.from(managed.values())) {
-        if (!seenControllers.has(record.controller)) detach(record);
+        if (!seenControllers.has(record.controller)) release(record);
       }
       for (const [root, observer] of observers) {
         if (seenRoots.has(root)) continue;
