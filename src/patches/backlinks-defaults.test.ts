@@ -363,6 +363,20 @@ describe("Backlinks defaults", () => {
     handle.cleanup();
   });
 
+  it("brings every result list to a changed Collapse results setting", () => {
+    const { controller } = fakeController();
+    const { handle, configure } = setup({}, [{ backlink: controller }]);
+
+    // The view's own Collapse results button sets the section's flag, then Mod+clicking a result's fold arrow
+    // expands only its list. The section's flag already matches the new setting.
+    controller.setCollapseAll(true);
+    controller.backlinkDom.setCollapseAll(false);
+    configure("collapseResults", true);
+    expect(controller.backlinkDom.collapseAll).toBe(true);
+    expect(controller.unlinkedDom.collapseAll).toBe(true);
+    handle.cleanup();
+  });
+
   it("applies a new file's defaults before Obsidian searches it", () => {
     const { controller, nativeUpdate } = fakeController("a.md");
     const { handle, rescan } = setup({}, [{ backlink: controller }]);
@@ -583,6 +597,20 @@ describe("Backlinks defaults", () => {
     const scans = iterate.mock.calls.length;
     root.createDiv();
     await Promise.resolve();
+    vi.advanceTimersByTime(0);
+    expect(iterate).toHaveBeenCalledTimes(scans);
+    handle.cleanup();
+  });
+
+  it("looks for Backlinks in document only in Markdown views", async () => {
+    const containerEl = createDiv();
+    const root = containerEl.createDiv("embedded-backlinks");
+    const { handle, iterate } = setup({}, [{ containerEl }]);
+    const scans = iterate.mock.calls.length;
+
+    // Changes to an observed root would trigger a scan.
+    root.createDiv();
+    await Promise.resolve(); // MutationObserver callbacks run as a microtask.
     vi.advanceTimersByTime(0);
     expect(iterate).toHaveBeenCalledTimes(scans);
     handle.cleanup();
