@@ -195,6 +195,17 @@ function controllerFilePath(controller: BacklinksController): string | null {
 }
 
 /**
+ * Brings both result lists to the Collapse results setting. The section's
+ * setCollapseAll skips them when its own flag already matches, but
+ * Mod+clicking a result's fold arrow changes only that list's flag.
+ */
+function setResultListsCollapsed(controller: BacklinksController, collapsed: boolean): void {
+  for (const list of [controller.backlinkDom, controller.unlinkedDom]) {
+    if (isResultList(list) && list.collapseAll !== collapsed) list.setCollapseAll(collapsed);
+  }
+}
+
+/**
  * Sets the initial navigation state of Obsidian's Backlinks controller. The
  * controller's own methods update linked and unlinked result DOMs together;
  * the top-level Unlinked mentions section has a separate collapsed state.
@@ -325,13 +336,7 @@ export const backlinksDefaults: Patch = {
     const applyDisplayDefaults = (controller: BacklinksController): void => {
       const config = getConfig();
       controller.setCollapseAll(config.collapseResults);
-      // The section skips this when its own flag already matches, but
-      // Mod+clicking a result's fold arrow changes only that list's flag.
-      for (const list of [controller.backlinkDom, controller.unlinkedDom]) {
-        if (isResultList(list) && list.collapseAll !== config.collapseResults) {
-          list.setCollapseAll(config.collapseResults);
-        }
-      }
+      setResultListsCollapsed(controller, config.collapseResults);
       controller.setExtraContext(config.showMoreContext);
       controller.setSortOrder(config.sortOrder);
       setUnlinkedExpanded(controller, config.expandUnlinked);
@@ -606,6 +611,7 @@ export const backlinksDefaults: Patch = {
           switch (key) {
             case "collapseResults":
               record.controller.setCollapseAll(config.collapseResults);
+              setResultListsCollapsed(record.controller, config.collapseResults);
               break;
             case "showMoreContext":
               record.controller.setExtraContext(config.showMoreContext);
