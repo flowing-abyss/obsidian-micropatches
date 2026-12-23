@@ -328,6 +328,19 @@ describe("Backlinks defaults", () => {
     expect(button.getAttribute("aria-label")).toBe("Show search filter");
   });
 
+  it("keeps the translated title when Obsidian resolves property access as a translation key", () => {
+    const { controller, button } = fakeController();
+    const action = moveButtonToHeaderActions(controller, button);
+    action.title = new Proxy(() => "Suchfilter anzeigen", {
+      get: (_target, key) => () => `plugins.backlinks.label-show-search.${String(key)}`,
+    });
+    const { handle } = setup({ defaultFilter: "-path:Diary" }, [{ backlink: controller }]);
+
+    controller.setExtraContext(true);
+    expect(button.getAttribute("aria-label")).toBe("Suchfilter anzeigen. Default filter set in Micropatches");
+    handle.cleanup();
+  });
+
   it("keeps the status and the dot when the Obsidian 1.16 header redraws", () => {
     const { controller, search, button } = fakeController();
     const action = moveButtonToHeaderActions(controller, button);
@@ -574,6 +587,42 @@ describe("Backlinks defaults", () => {
     rescan();
     expect(native).not.toHaveBeenCalled();
     expect(controller.updateSearch).toBe(native);
+    handle.cleanup();
+  });
+
+  it("applies defaults once and releases the indicator when the header action is frozen", () => {
+    const { controller, native, button } = fakeController();
+    Object.freeze(moveButtonToHeaderActions(controller, button));
+    const { handle, rescan } = setup({ collapseResults: true, defaultFilter: "-path:Diary" }, [
+      { backlink: controller },
+    ]);
+
+    rescan();
+    expect(controller.setCollapseAll).toHaveBeenCalledExactlyOnceWith(true);
+    expect(controller.searchQuery).toEqual({ query: "-path:Diary" });
+    expect(button.querySelectorAll(DOT)).toHaveLength(1);
+    handle.cleanup();
+    expect(button.querySelector(DOT)).toBeNull();
+    expect(controller.updateSearch).toBe(native);
+  });
+
+  it("cancels the pending search in its original window when a pane moves and closes", () => {
+    const { controller, search, button, native } = fakeController();
+    const views: LeafView[] = [{ backlink: controller }];
+    const { handle, rescan } = setup({ defaultFilter: "-path:Diary" }, views);
+    typeQuery(search, "tag:#idea");
+    native.mockClear();
+
+    // A window can only cancel its own timers.
+    const popout = { setTimeout: vi.fn(), clearTimeout: vi.fn() };
+    Object.defineProperty(search.inputEl, "win", { value: popout });
+    views.length = 0;
+    rescan();
+    vi.advanceTimersByTime(300);
+
+    expect(popout.clearTimeout).not.toHaveBeenCalled();
+    expect(native).not.toHaveBeenCalled();
+    expect(button.hasClass(INDICATOR)).toBe(false);
     handle.cleanup();
   });
 
