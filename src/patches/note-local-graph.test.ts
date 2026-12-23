@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { MarkdownView as MarkdownViewOriginal, PluginManifest, View } from "obsidian";
 import { App, MarkdownView, Plugin, WorkspaceLeaf } from "obsidian-test-mocks/obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -210,6 +211,76 @@ describe("Local graph in notes", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each(["top", "bottom"] as const)("tracks only editor rows when the graph is at the %s", async (position) => {
+    const styles = document.head.createEl("style", { text: readFileSync("styles.css", "utf8") });
+    const { app, view, title, handle } = await setup({ position }, {}, (markdown) => {
+      document.body.append(markdown.containerEl);
+      const editor = markdown.contentEl.querySelector(".markdown-source-view");
+      editor?.addClass("mod-cm6");
+      const sizer = editor?.querySelector(".cm-sizer");
+      sizer?.addClass("has-backlinks");
+      sizer?.createDiv("metadata-container");
+      sizer?.createDiv("cm-contentContainer");
+      sizer?.createDiv("embedded-backlinks");
+    });
+    const sizer = title.parentElement;
+    if (!sizer) throw new Error("Missing editor");
+    const rows = () => sizer.style.getPropertyValue("--micropatches-graph-rows");
+    const changed = vi.fn();
+    const mutations = new MutationObserver(changed);
+    try {
+      expect(getComputedStyle(sizer).gridTemplateRows).toContain("[backlinks]");
+      expect(rows()).toBe("2");
+      mutations.observe(sizer, { attributes: true });
+      sizer.querySelector(".cm-contentContainer")?.createDiv("cm-line");
+      app.workspace.trigger("layout-change");
+      await frame();
+      expect(changed).not.toHaveBeenCalled();
+
+      const extra = sizer.createDiv();
+      await frame();
+      expect(rows()).toBe("3");
+      extra.remove();
+      await frame();
+      expect(rows()).toBe("2");
+      handle.onToggle?.(false);
+      sizer.createDiv();
+      await frame();
+      expect(rows()).toBe("");
+      expect(sizer.className).toBe("cm-sizer has-backlinks");
+    } finally {
+      mutations.disconnect();
+      handle.cleanup();
+      view.containerEl.remove();
+      styles.remove();
+    }
+  });
+
+  it.each(["resolve", "reject"])("cleans up an opening graph on disable before %s", async (outcome) => {
+    let finish = (): void => {};
+    const opening = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    vi.spyOn(WorkspaceLeaf.prototype, "open").mockImplementationOnce(async (view) => {
+      await opening;
+      if (outcome === "reject" || !view) throw new Error("Opening cancelled");
+      return view;
+    });
+    const { handle, graphs, title } = await setup({});
+    const graph = only(graphs);
+    handle.onToggle?.(false);
+    expect(title.nextElementSibling).toBeNull();
+    expect(title.parentElement?.className).toBe("cm-sizer");
+    finish();
+    await frame();
+    expect(graph.setState).not.toHaveBeenCalled();
+    expect(graph.close).toHaveBeenCalledOnce();
+    handle.onToggle?.(true);
+    await frame();
+    expect(graphs).toHaveLength(2);
+    handle.cleanup();
   });
 
   it("embeds a pinned local graph of the note below its title", async () => {

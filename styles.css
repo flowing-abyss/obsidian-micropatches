@@ -617,6 +617,14 @@ body.micropatches-instant-ui *:not(:is([class*="spinner"], [class*="loading"], .
   }
 }
 
+/* Obsidian 1.16 pins both backlinks and the editor's click target to the
+   named row. Make room for the graph above it in either graph position. */
+.markdown-source-view.mod-cm6 .cm-sizer.has-backlinks.micropatches-graph-grid {
+  grid-template-rows:
+    [title] auto [properties] auto [text] repeat(var(--micropatches-graph-rows), auto)
+    [backlinks] minmax(min-content, 1fr);
+}
+
 .micropatches-local-graph {
   position: relative;
   height: var(--micropatches-local-graph-height, 260px);
