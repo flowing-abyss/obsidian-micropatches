@@ -71,7 +71,7 @@ interface FeedbackTimer {
 // hidden syntax; null if visible text comes first.
 function adjacentElement(from: Element, direction: "previous" | "next"): Element | null {
   let node: ChildNode | null = direction === "previous" ? from.previousSibling : from.nextSibling;
-  while (node !== null && node.textContent === "") {
+  while (node?.textContent === "") {
     node = direction === "previous" ? node.previousSibling : node.nextSibling;
   }
   return node?.nodeType === Node.ELEMENT_NODE ? (node as Element) : null;

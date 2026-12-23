@@ -1,28 +1,28 @@
 import js from "@eslint/js";
+import { defineConfig } from "eslint/config";
 import eslintConfigPrettier from "eslint-config-prettier";
 import obsidianmd from "eslint-plugin-obsidianmd";
-import sonarjs from "eslint-plugin-sonarjs";
+import { configs as sonarConfigs } from "eslint-plugin-sonarjs";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 
 const source = ["src/**/*.ts"];
 const tests = ["src/**/*.test.ts"];
 
-export default [
+export default defineConfig([
   { ignores: ["main.js", "coverage/**", "node_modules/**", "dev-vault-micropatches/**"] },
-  js.configs.recommended,
   {
     files: ["*.mjs"],
+    extends: [js.configs.recommended],
     languageOptions: {
       globals: globals.node,
     },
   },
-  ...tseslint.configs.recommendedTypeChecked.map((c) => ({ ...c, files: source })),
-  // Keep obsidianmd's own package.json-scoped configs untouched, only rescope the source-linting ones.
-  ...obsidianmd.configs.recommended.map((c) =>
-    JSON.stringify(c.files ?? "").includes("package.json") ? c : { ...c, files: source },
-  ),
-  { ...sonarjs.configs.recommended, files: source },
+  {
+    files: [...source, "package.json", "manifest.json", "LICENSE"],
+    extends: [obsidianmd.configs.recommended],
+  },
+  { ...sonarConfigs.recommended, files: source },
   {
     files: source,
     languageOptions: {
@@ -115,4 +115,4 @@ export default [
     },
   },
   eslintConfigPrettier,
-];
+]);
