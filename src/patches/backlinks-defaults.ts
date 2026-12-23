@@ -121,7 +121,7 @@ interface ManagedController {
   hadOwnChangeCallback: boolean;
   patchedChangeCallback: (value: string) => void;
   indicator: SearchIndicator | null;
-  searchTimer: number | null;
+  cancelSearch: (() => void) | null;
   lastFilePath: string | null | undefined;
   hiddenDefaultActive: boolean;
   invalidFilterNotified: string | null;
@@ -274,9 +274,8 @@ export const backlinksDefaults: Patch = {
     };
 
     const clearSearchTimer = (record: ManagedController): void => {
-      if (record.searchTimer === null) return;
-      record.search.inputEl.win.clearTimeout(record.searchTimer);
-      record.searchTimer = null;
+      record.cancelSearch?.();
+      record.cancelSearch = null;
     };
 
     const runNativeSearch = (record: ManagedController): void => {
@@ -423,7 +422,8 @@ export const backlinksDefaults: Patch = {
                 original: originalTitle,
                 hadOwn: Object.prototype.hasOwnProperty.call(action, "title"),
                 patched: (): string => {
-                  const base = originalTitle.call(action);
+                  // Obsidian resolves property access on translated titles, including .call, as a translation key.
+                  const base = Reflect.apply(originalTitle, action, []);
                   if (disposed || !ctx.isEnabled() || managed.get(controller) !== record) return base;
                   return tooltipWithStatus(base, filterStatus(record));
                 },
@@ -465,10 +465,14 @@ export const backlinksDefaults: Patch = {
         }
         clearSearchTimer(record);
         updateIndicator(record);
-        record.searchTimer = search.inputEl.win.setTimeout(() => {
-          record.searchTimer = null;
+        const win = search.inputEl.win;
+        const timer = win.setTimeout(() => {
+          record.cancelSearch = null;
           runEffectiveSearch(record);
         }, 300);
+        record.cancelSearch = () => {
+          win.clearTimeout(timer);
+        };
       };
 
       const record: ManagedController = {
@@ -484,7 +488,7 @@ export const backlinksDefaults: Patch = {
         hadOwnChangeCallback: Object.prototype.hasOwnProperty.call(search, "changeCallback"),
         patchedChangeCallback,
         indicator,
-        searchTimer: null,
+        cancelSearch: null,
         lastFilePath: undefined,
         hiddenDefaultActive: false,
         invalidFilterNotified: null,
@@ -493,7 +497,7 @@ export const backlinksDefaults: Patch = {
       controller.updateSearch = patchedUpdateSearch;
       if (typeof originalUpdate === "function") controller.update = patchedUpdate;
       search.changeCallback = patchedChangeCallback;
-      if (indicator?.title) indicator.title.action.title = indicator.title.patched;
+      if (indicator?.title) Reflect.set(indicator.title.action, "title", indicator.title.patched);
       managed.set(controller, record);
       updateIndicator(record);
       return record;
