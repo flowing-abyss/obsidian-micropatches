@@ -55,11 +55,16 @@ const PAGER_CLASS = "micropatches-bases-pagination";
 // On the result count while a pager follows it.
 const PAGED_CLASS = "micropatches-bases-paginated";
 
+// Moving a tab changes the element's document but keeps its original prototype.
+function isHtmlElement(el: Partial<HTMLElement> | undefined): el is HTMLElement {
+  return el?.nodeType === Node.ELEMENT_NODE && el.namespaceURI === "http://www.w3.org/1999/xhtml";
+}
+
 function resultCountEl(controller: Partial<QueryController>): HTMLElement | null {
   const item = controller.resultsMenu?.toolbarItem;
   // 1.14 moved the button's containerEl to the toolbar item itself.
   const el = item?.containerEl ?? item?.button?.containerEl;
-  return el?.instanceOf(HTMLElement) === true ? el : null;
+  return isHtmlElement(el) ? el : null;
 }
 
 function isQueryController(value: unknown): value is QueryController {
@@ -70,7 +75,7 @@ function isQueryController(value: unknown): value is QueryController {
     typeof candidate.notifyView === "function" &&
     typeof candidate.addChild === "function" &&
     typeof candidate.removeChild === "function" &&
-    candidate.viewContainerEl?.instanceOf(HTMLElement) === true &&
+    isHtmlElement(candidate.viewContainerEl) &&
     resultCountEl(candidate) !== null
   );
 }

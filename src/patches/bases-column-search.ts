@@ -2,6 +2,7 @@ import {
   type App,
   type BasesEntry,
   type BasesPropertyId,
+  type BasesQueryResult,
   type BasesViewConfig,
   Component,
   FileValue,
@@ -36,7 +37,7 @@ interface QueryController {
   results: Map<TFile, BasesEntry>;
   view: unknown;
   propertyMenu?: { toolbarItem?: { menu?: unknown } };
-  getViewConfig(): BasesViewConfig | null | undefined;
+  getViewConfig(): (BasesViewConfig & { groupOrder?: unknown }) | null | undefined;
   // notifyView() runs every result through this (native search) before the
   // view's sort, limit and grouping, so filtering here is invisible to them.
   applySearchQuery: SearchFn;
@@ -46,6 +47,7 @@ interface QueryController {
 }
 
 interface TableView {
+  data?: BasesQueryResult;
   getCellFromDom(el: HTMLElement): { prop?: unknown } | null | undefined;
 }
 
@@ -115,6 +117,11 @@ const LIST_CHUNK = 30;
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
 
+// Moving a tab changes the element's document but keeps its original prototype.
+function isHtmlElement(el: Partial<HTMLElement> | undefined): el is HTMLElement {
+  return el?.nodeType === Node.ELEMENT_NODE && el.namespaceURI === "http://www.w3.org/1999/xhtml";
+}
+
 function isQueryController(value: unknown): value is QueryController {
   if (typeof value !== "object" || value === null) return false;
   const candidate = value as Partial<QueryController>;
@@ -125,8 +132,22 @@ function isQueryController(value: unknown): value is QueryController {
     typeof candidate.addChild === "function" &&
     typeof candidate.removeChild === "function" &&
     candidate.results instanceof Map &&
-    candidate.viewContainerEl?.instanceOf(HTMLElement) === true
+    isHtmlElement(candidate.viewContainerEl)
   );
+}
+
+// Bases hides unlisted groups before search, sorting and pagination.
+// Let Bases group the full set with its own value comparisons. Shadow the
+// current page and its cache so the displayed result stays untouched.
+function visibleEntries(
+  entries: BasesEntry[],
+  result: Pick<BasesQueryResult, "groupedData"> | undefined,
+  groupOrder: unknown,
+): BasesEntry[] {
+  if (!Array.isArray(groupOrder) || !result) return entries;
+  const snapshot = Object.assign(Object.create(result) as BasesQueryResult, { data: entries, groupedDataCache: null });
+  const visible = new Set(snapshot.groupedData.flatMap((group) => group.entries));
+  return entries.filter((entry) => visible.has(entry));
 }
 
 function isTableView(value: unknown): value is TableView {
@@ -159,7 +180,7 @@ function baseFile(controller: QueryController): unknown {
 // Element, not HTMLElement: a click on a header icon lands on an SVG node.
 function targetElement(evt: UIEvent): Element | null {
   const node = evt.targetNode;
-  return node?.instanceOf(Element) === true ? node : null;
+  return node?.nodeType === Node.ELEMENT_NODE ? (node as Element) : null;
 }
 
 export function tokenize(query: string): string[] {
@@ -455,12 +476,10 @@ export const basesColumnSearch: Patch = {
     // and the other columns' filters, most frequent first.
     const collectOptions = (state: ControllerState, prop: BasesPropertyId): ValueOption[] => {
       const { controller } = state;
-      const order = controller.getViewConfig()?.getOrder() ?? [];
-      const entries = applyFilters(
-        state,
-        state.search.call(controller, Array.from(controller.results.values()), order),
-        prop,
-      );
+      const config = controller.getViewConfig();
+      const result = isTableView(controller.view) ? controller.view.data : undefined;
+      const visible = visibleEntries(Array.from(controller.results.values()), result, config?.groupOrder);
+      const entries = applyFilters(state, state.search.call(controller, visible, config?.getOrder() ?? []), prop);
       const options = new Map<string, ValueOption>();
       for (const entry of entries) {
         const seen = new Set<string>();

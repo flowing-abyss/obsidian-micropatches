@@ -1,8 +1,16 @@
 import type { BasesEntry, BasesEntryGroup, BasesPropertyId, PluginManifest } from "obsidian";
-import { App, Component, NumberValue, Plugin, StringValue } from "obsidian-test-mocks/obsidian";
+import {
+  App,
+  BasesEntry as MockEntry,
+  Component,
+  NumberValue,
+  Plugin,
+  StringValue,
+  TFile,
+} from "obsidian-test-mocks/obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PatchContext, PatchHandle } from "../patch";
-import { basesGroups, changeValue, groupRule, hasFileLookup } from "./bases-groups";
+import { basesGroups, changeValue, groupRule, hasFileLookup, visibleEntries } from "./bases-groups";
 
 type Expression = NonNullable<NonNullable<Parameters<typeof groupRule>[1][string]>["formula"]>;
 const ident = (id: string): Expression => ({ type: "ident", id });
@@ -38,6 +46,39 @@ function ruleFor(expression: Expression) {
   if (!rule) throw new Error("Expected a reversible formula");
   return rule;
 }
+
+describe("entries used to predict a move on a limited page", () => {
+  it("uses native group membership across pages without changing the order or the live cache", () => {
+    const { vault } = App.createConfigured__();
+    const entries = [1, "01", "1"].map((status, index) => {
+      const entry = MockEntry.create__(null, TFile.create__(vault, `${index}.md`));
+      const value = typeof status === "number" ? NumberValue.create__(status) : StringValue.create__(status);
+      entry.setValue__("note.status", value.asOriginalType__());
+      return entry.asOriginalType__();
+    });
+    const page = entries.slice(0, 1);
+    const cached = [{ entries: page, hasKey: () => true }];
+    const result = {
+      data: page,
+      groupedDataCache: cached as BasesEntryGroup[] | null,
+      get groupedData(): BasesEntryGroup[] {
+        // The native grouping includes numeric 1 and string "1" but hides "01".
+        this.groupedDataCache ??= [
+          {
+            entries: this.data.filter((entry) => entry.getValue("note.status")?.toString() === "1").reverse(),
+            hasKey: () => true,
+          },
+        ];
+        return this.groupedDataCache;
+      },
+    };
+
+    expect(visibleEntries(entries, result, ["1"])).toEqual([entries[0], entries[2]]);
+    expect(result.data).toBe(page);
+    expect(result.groupedDataCache).toBe(cached);
+    expect(visibleEntries(entries, result, undefined)).toBe(entries);
+  });
+});
 
 describe("group property changes", () => {
   it.each([

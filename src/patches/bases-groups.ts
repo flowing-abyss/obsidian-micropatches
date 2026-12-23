@@ -64,6 +64,7 @@ interface Entry extends BasesEntry {
 }
 interface Config extends BasesViewConfig {
   groupBy?: { property: BasesPropertyId };
+  groupOrder?: unknown;
   getLimit?(): number;
 }
 interface NativeFolding {
@@ -451,6 +452,15 @@ function insertionPoint(
   };
 }
 
+// Moving a tab changes the element's document but keeps its original prototype.
+function isHtmlElement(el: Partial<HTMLElement> | undefined): el is HTMLElement {
+  return el?.nodeType === Node.ELEMENT_NODE && el.namespaceURI === "http://www.w3.org/1999/xhtml";
+}
+
+function isElement(node: Node | null): node is Element {
+  return node?.nodeType === Node.ELEMENT_NODE;
+}
+
 function isTable(value: unknown): value is Table {
   const view = value as Partial<Table> | null;
   return (
@@ -459,7 +469,7 @@ function isTable(value: unknown): value is Table {
     Array.isArray(view.rows) &&
     typeof view.display === "function" &&
     typeof view.updateVirtualDisplay === "function" &&
-    view.scrollEl?.instanceOf(HTMLElement) === true
+    isHtmlElement(view.scrollEl)
   );
 }
 
@@ -470,7 +480,7 @@ function isController(value: unknown): value is Controller {
     typeof c.addChild === "function" &&
     typeof c.removeChild === "function" &&
     typeof c.applySearchQuery === "function" &&
-    c.viewContainerEl?.instanceOf(HTMLElement) === true
+    isHtmlElement(c.viewContainerEl)
   );
 }
 
@@ -522,6 +532,20 @@ function projectEntry(
   // Formula evaluation catches exceptions. Keep a flag instead of throwing
   // when a formula reads file metadata we cannot predict before a disk write.
   return { entry: projected, reliable: () => reliable };
+}
+
+// Bases hides unlisted groups before search, sorting and pagination.
+// Let Bases group the full set with its own value comparisons. Shadow the
+// current page and its cache so the displayed result stays untouched.
+export function visibleEntries(
+  entries: BasesEntry[],
+  result: Pick<BasesQueryResult, "groupedData"> | undefined,
+  groupOrder: unknown,
+): BasesEntry[] {
+  if (!Array.isArray(groupOrder) || !result) return entries;
+  const snapshot = Object.assign(Object.create(result) as BasesQueryResult, { data: entries, groupedDataCache: null });
+  const visible = new Set(snapshot.groupedData.flatMap((group) => group.entries));
+  return entries.filter((entry) => visible.has(entry));
 }
 
 function movePlan(app: App, drag: RowTarget, target: BasesEntryGroup): Plan {
@@ -596,7 +620,8 @@ function movePlan(app: App, drag: RowTarget, target: BasesEntryGroup): Plan {
   const limit = view.config.getLimit?.() ?? 0;
   if (limit > 0) {
     if (!controller.results) return { reason: "The position within this result limit is unavailable." };
-    const all = controller.applySearchQuery(Array.from(controller.results.values()), view.config.getOrder());
+    const visible = visibleEntries(Array.from(controller.results.values()), view.data, view.config.groupOrder);
+    const all = controller.applySearchQuery(visible, view.config.getOrder());
     all.sort((a, b) => collator.compare(a.file.path, b.file.path));
     view.data.applySort(all);
     const first = view.data.data[0];
@@ -821,7 +846,7 @@ export const basesGroups: Patch = {
         if (evt.defaultPrevented || evt.button !== 0 || evt.ctrlKey || evt.metaKey || evt.altKey || evt.shiftKey)
           return;
         const node = evt.targetNode;
-        if (node?.instanceOf(Element) !== true || !node.closest(".bases-group-heading")) return;
+        if (!isElement(node) || !node.closest(".bases-group-heading")) return;
         if (
           node.closest<HTMLElement>("[contenteditable]")?.isContentEditable === true ||
           node.closest("a, .internal-link, button, input, select, textarea, [role='button']")
@@ -972,7 +997,7 @@ export const basesGroups: Patch = {
       )
         return;
       const node = evt.targetNode;
-      if (node?.instanceOf(Element) !== true) return;
+      if (!isElement(node)) return;
       const editable = node.closest<HTMLElement>("[contenteditable]");
       if (
         (editable?.isContentEditable === true && editable.contains(node.doc.activeElement)) ||
@@ -1323,7 +1348,7 @@ export const basesGroups: Patch = {
           records.some((record) =>
             [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)].some(
               (node) =>
-                node.instanceOf(Element) &&
+                isElement(node) &&
                 (node.matches(".bases-view, .bases-table-container") ||
                   node.querySelector(".bases-view, .bases-table-container") !== null),
             ),

@@ -139,6 +139,19 @@ describe("Bases pagination", () => {
     expect(base.shown[0]).toBe(10);
   });
 
+  it("keeps paging after the tab moves to a different window", async () => {
+    const base = fakeBase(app, { getLimit: () => 10, getSort: () => [] }, () => 25);
+    const frame = document.body.createEl("iframe");
+    const other = frame.contentDocument;
+    if (!other || !base.anchorEl.parentElement) throw new Error("Missing test window or toolbar");
+    other.body.append(base.anchorEl.parentElement, base.viewContainerEl);
+
+    await render(base);
+    expect(base.label()).toBe("1 / 3");
+    await click(base.button(1));
+    expect(base.shown[0]).toBe(10);
+  });
+
   it("sits right after the result count", async () => {
     const base = fakeBase(app, { getLimit: () => 10, getSort: () => [] }, () => 25);
 

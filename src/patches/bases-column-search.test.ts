@@ -131,9 +131,9 @@ class FakeController extends Component {
   viewName = "Table";
   readonly viewContainerEl = createDiv("bases-view");
   readonly results = new Map<string, Entry>();
-  view: unknown = { getCellFromDom: (el: HTMLElement) => ({ prop: el.getAttribute("data-prop") }) };
+  view: object = { getCellFromDom: (el: HTMLElement) => ({ prop: el.getAttribute("data-prop") }) };
   propertyMenu: unknown = { toolbarItem: { menu: new FakeMenu() } };
-  readonly config = BasesViewConfig.create__("", "table", "Table");
+  readonly config = Object.assign(BasesViewConfig.create__("", "table", "Table"), { groupOrder: undefined });
   // Bases renders by running the results through applySearchQuery.
   readonly notifyView = vi.fn(() => {
     this.visible();
@@ -335,6 +335,20 @@ describe("bases-column-search values", () => {
 });
 
 describe("bases-column-search popover", () => {
+  it("counts only visible groups when collecting values for another column", () => {
+    const { controller } = setup(tasks());
+    Object.assign(controller.config, { groupOrder: ["Done"] });
+    const data = {
+      data: [] as Entry[],
+      get groupedData() {
+        return [{ entries: this.data.filter((entry) => entry.getValue(STATUS)?.toString() === "Done") }];
+      },
+    };
+    Object.assign(controller.view, { data });
+    click(header(controller, TAGS));
+    expect(options()).toEqual(["alpha 2", "project 1"]);
+  });
+
   it("opens on a header click instead of sorting, and closes on a second one", () => {
     const { controller } = setup(tasks());
 
