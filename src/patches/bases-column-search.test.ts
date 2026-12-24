@@ -9,6 +9,7 @@ import {
   App,
   BasesEntry,
   BasesViewConfig,
+  BooleanValue,
   Component,
   FileValue,
   LinkValue,
@@ -17,6 +18,7 @@ import {
   Menu,
   NullValue,
   NumberValue,
+  ObjectValue,
   Plugin,
   StringValue,
   type TFile,
@@ -405,16 +407,115 @@ describe("bases-column-search popover", () => {
     expect(lastMenu()).toMatchObject({ isOpen: true, title: "tags" });
   });
 
-  it("lists a column's values once per row, most frequent first", () => {
+  it("lists Empty first when present, then values by the number of rows containing them", () => {
     const { controller } = setup(tasks());
 
     click(header(controller, STATUS));
-    expect(options()).toEqual(["Done 2", "Blocked 1", "Todo 1"]);
+    expect(options()).toEqual(["Empty 1", "Done 2", "Blocked 1", "Todo 1"]);
     click(header(controller, TAGS));
-    expect(options()).toEqual(["alpha 2", "project 2", "beta 1"]);
+    expect(options()).toEqual(["Empty 1", "alpha 2", "project 2", "beta 1"]);
     // Every spelling of a note, link or file, is one value.
     click(header(controller, PEOPLE));
     expect(options()).toEqual(["[[Ann]] 3", "[[Bob]] 2", "[[Anne]] 1"]);
+  });
+
+  it("selects missing and unfilled properties together and clears Empty on a second pick", () => {
+    const { controller } = setup({
+      Write: {},
+      Review: { [STATUS]: NullValue.value.asOriginalType__() },
+      Ship: { [STATUS]: str("") },
+      Plan: { [STATUS]: str("  ") },
+      Test: { [STATUS]: str("Done") },
+    });
+
+    click(header(controller, STATUS));
+    expect(options()).toEqual(["Empty 4", "Done 1"]);
+    press("Enter");
+    expect(controller.visible()).toEqual(["Write", "Review", "Ship", "Plan"]);
+    click(header(controller, STATUS));
+    expect(input().value).toBe("Empty");
+    expect(row("Empty").classList.contains("mod-active")).toBe(true);
+    click(row("Empty"));
+    expect(controller.visible()).toEqual(ALL);
+    expect(input().value).toBe("");
+  });
+
+  it("counts a list once as empty only when none of its items have a value", () => {
+    const { controller } = setup({
+      Write: { [TAGS]: list() },
+      Review: { [TAGS]: list(str(" "), list(NullValue.value.asOriginalType__(), str(""))) },
+      Ship: { [TAGS]: list(list(), str("alpha"), str("")) },
+      Plan: { [TAGS]: ObjectValue.create__({}).asOriginalType__() },
+      Test: { [TAGS]: list(link("Ann")) },
+    });
+
+    const read = vi.spyOn(BasesEntry.prototype, "getValue");
+    click(header(controller, TAGS));
+    expect(read).toHaveBeenCalledTimes(controller.results.size);
+    expect(options()).toEqual(["Empty 3", "alpha 1", "[[Ann]] 1"]);
+    const resolve = vi.spyOn(app.metadataCache, "getFirstLinkpathDest");
+    click(row("Empty"));
+    expect(controller.visible()).toEqual(["Write", "Review", "Plan"]);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("keeps an active Empty filter removable after the last blank is filled", () => {
+    const { controller } = setup({ Write: {} });
+    click(header(controller, STATUS));
+    click(row("Empty"));
+    const entry = controller.results.get("Write");
+    if (!entry) throw new Error("Missing entry");
+    BasesEntry.fromOriginalType__(entry).setValue__(STATUS, str("Done"));
+    expect(controller.visible()).toEqual([]);
+
+    click(header(controller, STATUS));
+    expect(options()).toEqual(["Empty 0"]);
+    click(row("Empty"));
+    expect(options()).toEqual(["Done 1"]);
+    expect(controller.visible()).toEqual(["Write"]);
+  });
+
+  it("keeps zero, false and literal Empty distinct from missing values and failed reads", () => {
+    const { controller } = setup({
+      Write: {},
+      Review: { [STATUS]: NumberValue.create__(0).asOriginalType__() },
+      Ship: { [STATUS]: BooleanValue.create__(false).asOriginalType__() },
+      Plan: { [STATUS]: str("Empty") },
+      Test: {},
+    });
+    const broken = controller.results.get("Test");
+    if (!broken) throw new Error("Missing entry");
+    vi.spyOn(broken, "getValue").mockImplementation(() => {
+      throw new Error("Formula failed");
+    });
+
+    click(header(controller, STATUS));
+    expect(options()[0]).toBe("Empty 1");
+    press("Enter");
+    expect(controller.visible()).toEqual(["Write"]);
+    click(header(controller, STATUS));
+    type("empty");
+    expect(options()).toEqual(["Empty 1"]);
+    press("Enter");
+    expect(controller.visible()).toEqual(["Plan"]);
+  });
+
+  it("counts only rows left by the other filters and stops at the first nonblank item", () => {
+    const tags = list(str("alpha"), str("beta"));
+    const { controller } = setup({
+      Write: { [STATUS]: str("Done") },
+      Review: { [STATUS]: str("Todo") },
+      Ship: { [STATUS]: str("Done"), [TAGS]: tags },
+    });
+
+    click(header(controller, STATUS));
+    click(row("Done"));
+    click(header(controller, TAGS));
+    expect(options()).toEqual(["Empty 1", "alpha 1", "beta 1"]);
+    const get = vi.spyOn(ListValue.prototype, "get");
+    click(row("Empty"));
+    expect(controller.visible()).toEqual(["Write"]);
+    expect(get).toHaveBeenCalledTimes(1);
   });
 
   it("orders equally frequent values naturally", () => {
@@ -488,9 +589,9 @@ describe("bases-column-search popover", () => {
     const selected = (): string => label(lastMenu().menuEl.querySelector(".is-selected") ?? createDiv());
 
     click(header(controller, STATUS));
-    expect(selected()).toBe("Done 2");
+    expect(selected()).toBe("Empty 1");
     press("ArrowDown");
-    expect(selected()).toBe("Blocked 1");
+    expect(selected()).toBe("Done 2");
     press("ArrowUp");
     press("ArrowUp");
     expect(selected()).toBe("Todo 1");

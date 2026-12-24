@@ -14,12 +14,14 @@ import {
   MarkdownRenderer,
   Menu,
   NullValue,
+  ObjectValue,
   Platform,
   type Plugin,
   type Scope,
   SearchComponent,
   setIcon,
   setTooltip,
+  StringValue,
   TFile,
   type Value,
 } from "obsidian";
@@ -101,13 +103,18 @@ interface CellItem {
   file: TFile | null;
 }
 
-interface ValueOption extends CellItem {
+interface ItemOption extends CellItem {
   key: string;
   // Every label the value was seen under, lowercased, one per line.
   lower: string;
   count: number;
   sourcePath: string;
 }
+
+// Real keys are prefixed with "text:", "link:" or "file:", even for a literal "Empty".
+const EMPTY_KEY = "empty";
+type EmptyOption = { key: typeof EMPTY_KEY; label: string; count: number };
+type ValueOption = ItemOption | EmptyOption;
 
 const POPOVER_CLASS = "micropatches-bases-column-search";
 const INDICATOR_CLASS = "micropatches-bases-column-filter";
@@ -196,6 +203,29 @@ export function parseWikilink(text: string): { link: string; display: string | n
   return { link: inner.slice(0, bar), display: display !== "" ? display : null };
 }
 
+// A read failure is different from a missing property (null or NullValue).
+function readCell(entry: BasesEntry, prop: BasesPropertyId): Value | null | undefined {
+  try {
+    return entry.getValue(prop);
+  } catch {
+    return undefined;
+  }
+}
+
+// Use the same rule for individual list items and whole cells. Zero and
+// unchecked checkboxes have a value even though isTruthy() returns false.
+function isEmpty(value: Value | null): boolean {
+  if (!value || value instanceof NullValue) return true;
+  if (value instanceof ListValue) {
+    for (let index = 0; index < value.length(); index++) {
+      if (!isEmpty(value.get(index))) return false;
+    }
+    return true;
+  }
+  if (value instanceof ObjectValue) return value.isEmpty();
+  return value instanceof StringValue && value.toString().trim() === "";
+}
+
 export function describe(value: Value): CellItem | null {
   if (value instanceof LinkValue) {
     const { link, display } = parseWikilink(value.toString());
@@ -208,12 +238,12 @@ export function describe(value: Value): CellItem | null {
       return { value, label, link: null, display: null, file };
     }
   }
-  const label = value.toString();
-  return label.trim() !== "" ? { value, label, link: null, display: null, file: null } : null;
+  if (isEmpty(value)) return null;
+  return { value, label: value.toString(), link: null, display: null, file: null };
 }
 
 function collect(value: Value | null, items: CellItem[]): void {
-  if (!value || value instanceof NullValue) return;
+  if (!value) return;
   if (value instanceof ListValue) {
     for (let index = 0; index < value.length(); index++) collect(value.get(index), items);
     return;
@@ -223,14 +253,8 @@ function collect(value: Value | null, items: CellItem[]): void {
 }
 
 export function cellItems(entry: BasesEntry, prop: BasesPropertyId): CellItem[] {
-  let value: Value | null;
-  try {
-    value = entry.getValue(prop);
-  } catch {
-    return [];
-  }
   const items: CellItem[] = [];
-  collect(value, items);
+  collect(readCell(entry, prop) ?? null, items);
   return items;
 }
 
@@ -314,6 +338,12 @@ export const basesColumnSearch: Patch = {
 
     const matcher = (prop: BasesPropertyId, filter: ColumnFilter): ((entry: BasesEntry) => boolean) => {
       const { key } = filter;
+      if (key === EMPTY_KEY) {
+        return (entry) => {
+          const value = readCell(entry, prop);
+          return value !== undefined && isEmpty(value);
+        };
+      }
       if (key !== null) {
         return (entry) => cellItems(entry, prop).some((item) => itemKey(app, item, entry.file.path) === key);
       }
@@ -474,19 +504,34 @@ export const basesColumnSearch: Patch = {
 
     // Distinct values of the column among rows that pass the native search
     // and the other columns' filters, most frequent first.
-    const collectOptions = (state: ControllerState, prop: BasesPropertyId): ValueOption[] => {
+    const collectOptions = (
+      state: ControllerState,
+      prop: BasesPropertyId,
+    ): { values: ItemOption[]; empty: EmptyOption } => {
       const { controller } = state;
       const config = controller.getViewConfig();
       const result = isTableView(controller.view) ? controller.view.data : undefined;
       const visible = visibleEntries(Array.from(controller.results.values()), result, config?.groupOrder);
       const entries = applyFilters(state, state.search.call(controller, visible, config?.getOrder() ?? []), prop);
-      const options = new Map<string, ValueOption>();
+      const options = new Map<string, ItemOption>();
+      const items: CellItem[] = [];
+      const empty: EmptyOption = { key: EMPTY_KEY, label: "Empty", count: 0 };
       for (const entry of entries) {
-        const seen = new Set<string>();
-        for (const item of cellItems(entry, prop)) {
+        const value = readCell(entry, prop);
+        if (value === undefined) continue;
+        items.length = 0;
+        collect(value, items);
+        if (items.length === 0) {
+          empty.count++;
+          continue;
+        }
+        const seen = items.length > 1 ? new Set<string>() : null;
+        for (const item of items) {
           const key = itemKey(app, item, entry.file.path);
-          if (seen.has(key)) continue;
-          seen.add(key);
+          if (seen) {
+            if (seen.has(key)) continue;
+            seen.add(key);
+          }
           const lower = item.label.toLowerCase();
           const option = options.get(key);
           if (option) {
@@ -498,12 +543,17 @@ export const basesColumnSearch: Patch = {
           }
         }
       }
-      return Array.from(options.values()).sort((a, b) =>
+      const values = Array.from(options.values()).sort((a, b) =>
         a.count !== b.count ? b.count - a.count : collator.compare(a.label, b.label),
       );
+      return { values, empty };
     };
 
     const renderValue = (el: HTMLElement, option: ValueOption, component: Component): void => {
+      if (!("value" in option)) {
+        el.createEl("em", { text: option.label });
+        return;
+      }
       const linktext = option.file ? app.metadataCache.fileToLinktext(option.file, option.sourcePath) : option.link;
       if (linktext !== null) {
         // Rendered as Markdown so link decorators such as Supercharged Links
@@ -551,7 +601,7 @@ export const basesColumnSearch: Patch = {
       search.inputEl.parentElement?.addClass("mod-raised");
       const groupEl = containerEl.createDiv("bases-toolbar-items").createDiv("suggestion-group");
 
-      let options = collectOptions(state, prop);
+      let { values, empty } = collectOptions(state, prop);
       const rows = new Map<string, HTMLElement>();
       const optionOf = new WeakMap<HTMLElement, ValueOption>();
       let matching: ValueOption[] = [];
@@ -579,21 +629,29 @@ export const basesColumnSearch: Patch = {
         if (option && scroll) rows.get(option.key)?.scrollIntoView({ block: "nearest" });
       };
 
+      const matchOptions = (activeKey: string | null): ValueOption[] => {
+        // Empty is a choice, not a search term. Typing "empty" still finds literal text.
+        if (activeKey === EMPTY_KEY) return [empty];
+        const tokens = tokenize(search.getValue());
+        const [first] = tokens;
+        if (first === undefined) return empty.count > 0 ? [empty, ...values] : values;
+
+        // Values that start with what you typed come first.
+        const prefix: ItemOption[] = [];
+        const rest: ItemOption[] = [];
+        for (const option of values) {
+          if (!tokens.every((token) => option.lower.includes(token))) continue;
+          if (option.lower.startsWith(first)) prefix.push(option);
+          else rest.push(option);
+        }
+        return prefix.concat(rest);
+      };
+
       // more: render the next chunk of the same list instead of starting over.
       const render = (more = false): void => {
-        if (!more) matching = options;
-        const tokens = more ? [] : tokenize(search.getValue());
-        if (tokens.length > 0) {
-          const [first = ""] = tokens;
-          matching = options.filter((option) => tokens.every((token) => option.lower.includes(token)));
-          // Values that start with what you typed come first.
-          matching = [
-            ...matching.filter((option) => option.lower.startsWith(first)),
-            ...matching.filter((option) => !option.lower.startsWith(first)),
-          ];
-        }
-        shown = matching.slice(0, more ? shown.length + LIST_CHUNK : LIST_CHUNK);
         const activeKey = filtersOf(state)?.get(prop)?.key ?? null;
+        if (!more) matching = matchOptions(activeKey);
+        shown = matching.slice(0, more ? shown.length + LIST_CHUNK : LIST_CHUNK);
         groupEl.setChildrenInPlace(
           shown.map((option) => {
             const row = rowFor(option);
@@ -686,7 +744,8 @@ export const basesColumnSearch: Patch = {
         // detached popover, alive; let go of the rows and the value list.
         groupEl.empty();
         rows.clear();
-        options = matching = shown = [];
+        values = [];
+        matching = shown = [];
         if (current?.menu === menu) current = null;
       });
       menu.setAutoDestroy(cellEl);
