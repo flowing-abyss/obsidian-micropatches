@@ -1,4 +1,4 @@
-import { App, type MarkdownView, moment, Plugin, type TFile } from "obsidian-test-mocks/obsidian";
+import { App, Events, type MarkdownView, moment, Plugin, type TFile } from "obsidian-test-mocks/obsidian";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   basename,
@@ -153,8 +153,13 @@ describe("getPeriodicNotesApi", () => {
     const { api } = fakeApi([], []);
 
     expect(getPeriodicNotesApi(app.asOriginalType__())).toBeNull();
+    installed = { settings: { daily: { enabled: true } } }; // Upstream 0.0.17 has no navigation API.
+    expect(getPeriodicNotesApi(app.asOriginalType__())).toBeNull();
     installed = api;
     expect(getPeriodicNotesApi(app.asOriginalType__())).toBe(api);
+    const legacy = { ...api, calendarSetManager: { getActiveSet: () => "main", getCalendarSets: () => [] } };
+    installed = legacy;
+    expect(getPeriodicNotesApi(app.asOriginalType__())).toBe(legacy);
     installed = { ...api, cache: { find: () => null } };
     expect(getPeriodicNotesApi(app.asOriginalType__())).toBeNull();
     installed = { ...api, calendarSetManager: { getCalendarSets: () => [] } };
@@ -188,7 +193,10 @@ describe("breadcrumbs", () => {
     const app = App.createConfigured__({ files: Object.fromEntries(files.map((file) => [file, ""])) });
     // 2024-01-02 is still cached but its file is gone.
     const { api, add } = fakeApi([DAILY], [...files, "Daily/2024-01-02.md"].map(daily), activeId);
-    Object.assign(app, { plugins: { getPlugin: (id: string) => (id === "periodic-notes" ? api : null) } });
+    const plugins = Object.assign(new Events(), {
+      getPlugin: (id: string): Api | null => (id === "periodic-notes" ? api : null),
+    });
+    Object.assign(app, { plugins });
     const leaf = app.workspace.getLeaf();
     await leaf.openFile(fileAt(app, path));
     const view = leaf.view as unknown as MarkdownView;
@@ -217,7 +225,7 @@ describe("breadcrumbs", () => {
         const disabled = button.disabled ? " (disabled)" : "";
         return `${kind}: ${button.textContent} / ${button.getAttribute("aria-label")}${disabled}`;
       });
-    return { app, api, add, view, handle, buttons, crumbs };
+    return { app, api, add, view, handle, buttons, crumbs, plugins };
   }
 
   it("links the previous and next existing notes", async () => {
@@ -292,6 +300,126 @@ describe("breadcrumbs", () => {
     app.workspace.trigger("periodic-notes:resolve", "day", file);
     vi.advanceTimersByTime(50);
 
+    expect(crumbs()[1]).toBe("is-next: 2024-01-04 / Open 2024-01-04");
+  });
+
+  it("never creates from a stale Open button when the next file disappears", async () => {
+    const { app, api, buttons } = await open("Daily/2024-01-03.md");
+    const file = fileAt(app, "Daily/2024-01-05.md");
+    const create = vi.spyOn(api, "createPeriodicNote");
+    await app.vault.delete(file);
+
+    buttons()[1]?.click();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it.each(["set", "granularity", "date"])(
+    "rejects a stale Create after a %s change on the same path",
+    async (change) => {
+      const { app, api, add, buttons } = await open("Daily/2024-01-05.md");
+      const button = buttons()[1];
+      const create = vi.spyOn(api, "createPeriodicNote");
+      const id = change === "set" ? "other" : "main";
+      const period = change === "granularity" ? "month" : "day";
+      api.calendarSetManager = { getActiveId: () => id, getCalendarSets: () => [{ id, [period]: DAILY.day }] };
+      for (const path of DAILY_FILES) add(note(id, period, path, basename(path)));
+      if (change === "date") add(note(id, period, "Daily/2024-01-05.md", "2024-01-06"));
+      app.workspace.trigger("periodic-notes:settings-updated");
+
+      button?.click();
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(create).not.toHaveBeenCalled();
+      expect(buttons()[1]).not.toBe(button);
+    },
+  );
+
+  it("does not create two periods on a double click", async () => {
+    const { app, api, add, buttons, view } = await open("Daily/2024-01-05.md");
+    const create = vi.spyOn(api, "createPeriodicNote").mockImplementation(async (_granularity, date) => {
+      const file = await app.asOriginalType__().vault.create(`Daily/${date.format("YYYY-MM-DD")}.md`, "");
+      add(daily(file.path));
+      return file;
+    });
+    const button = buttons()[1];
+    button?.click();
+    button?.click();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(view.file?.path).toBe("Daily/2024-01-06.md");
+  });
+
+  it.each(["delete", "rename", "resolve"])(
+    "drops the old neighbor after %s even if the cache already dropped it",
+    async (event) => {
+      const { app, api, crumbs } = await open("Daily/2024-01-03.md");
+      const file = fileAt(app, "Daily/2024-01-05.md");
+      api.cache.cachedFiles.get("main")?.delete(file.path);
+      if (event === "delete") await app.vault.delete(file);
+      else if (event === "rename") await app.vault.rename(file, "Other/renamed.md");
+      else app.workspace.trigger("periodic-notes:resolve", "day", file);
+      vi.advanceTimersByTime(50);
+
+      expect(crumbs()[1]).toBe("is-next is-create: 2024-01-04 / Create 2024-01-04");
+    },
+  );
+
+  it("removes controls when the current note loses its period", async () => {
+    const { app, api, crumbs } = await open("Daily/2024-01-03.md");
+    const file = fileAt(app, "Daily/2024-01-03.md");
+    api.cache.cachedFiles.get("main")?.delete(file.path);
+
+    app.workspace.trigger("periodic-notes:resolve", "day", file);
+    vi.advanceTimersByTime(50);
+
+    expect(crumbs()).toEqual([]);
+  });
+
+  it("refreshes on provider unload and reload without opening another file", async () => {
+    const { plugins, crumbs } = await open("Daily/2024-01-03.md");
+    const original = plugins.getPlugin;
+    plugins.getPlugin = () => null;
+    plugins.trigger("changed");
+    vi.advanceTimersByTime(50);
+    expect(crumbs()).toEqual([]);
+
+    plugins.getPlugin = original;
+    plugins.trigger("changed");
+    vi.advanceTimersByTime(50);
+    expect(crumbs()).toHaveLength(2);
+  });
+
+  it("does not navigate on a stale creation result after provider unload", async () => {
+    const { app, plugins, api, buttons, view, add } = await open("Daily/2024-01-05.md");
+    api.createPeriodicNote = async () => {
+      const file = await app.asOriginalType__().vault.create("Daily/2024-01-06.md", "");
+      add(daily(file.path));
+      plugins.getPlugin = () => null;
+      return file;
+    };
+
+    buttons()[1]?.click();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(view.file?.path).toBe("Daily/2024-01-05.md");
+  });
+
+  it("ignores resolve events while disabled and rebuilds on enable", async () => {
+    const { app, api, add, crumbs, handle } = await open("Daily/2024-01-03.md");
+    enabled = false;
+    handle.onToggle?.(false);
+    const file = await app.vault.create("Daily/2024-01-04.md", "");
+    add(daily(file.path));
+    const find = vi.spyOn(api.cache, "find");
+    app.workspace.trigger("periodic-notes:resolve", "day", file);
+    vi.advanceTimersByTime(50);
+    expect(find).not.toHaveBeenCalled();
+
+    enabled = true;
+    handle.onToggle?.(true);
     expect(crumbs()[1]).toBe("is-next: 2024-01-04 / Open 2024-01-04");
   });
 

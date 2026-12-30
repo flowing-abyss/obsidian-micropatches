@@ -51,6 +51,7 @@ interface PeriodicNotesApi {
 interface AppWithCommunityPlugins extends App {
   plugins?: {
     getPlugin(id: string): unknown;
+    on?(name: "changed", callback: () => void): EventRef;
   };
 }
 
@@ -176,6 +177,10 @@ export function labelForDate(api: PeriodicNotesApi, metadata: PeriodicNoteMetada
   return basename(date.format(format));
 }
 
+function periodKey(note: PeriodicNoteMetadata): string {
+  return [note.filePath, note.calendarSet, note.granularity, note.date.valueOf()].join("\n");
+}
+
 function periodName(metadata: PeriodicNoteMetadata): string {
   return PERIOD_NAMES[metadata.granularity];
 }
@@ -262,7 +267,12 @@ export const periodicBreadcrumbs: Patch = {
       return notes[currentIndex + (direction === "forwards" ? 1 : -1)] ?? null;
     };
 
-    const navigate = async (leaf: WorkspaceLeaf, state: NavigationState, direction: Direction): Promise<void> => {
+    const navigate = async (
+      leaf: WorkspaceLeaf,
+      state: NavigationState,
+      direction: Direction,
+      createFrom?: string,
+    ): Promise<void> => {
       if (!isCurrentNavigation(leaf, state)) return;
       const api = getPeriodicNotesApi(plugin.app);
       const view = leaf.view;
@@ -277,10 +287,13 @@ export const periodicBreadcrumbs: Patch = {
         return;
       }
 
+      // A stale Create must not act on a different file, calendar or period.
+      if (createFrom !== undefined && createFrom !== periodKey(current)) return;
       const adjacent = findExistingAdjacent(api, current, direction);
       let target: TFile | null = adjacent === null ? null : plugin.app.vault.getFileByPath(adjacent.filePath);
 
-      if (target === null && direction === "forwards") {
+      // An Open button must never turn into Create between render and click.
+      if (target === null && createFrom !== undefined) {
         if (activeCalendarSetId(api) !== current.calendarSet) return;
         const nextDate = shiftedDate(current, 1);
         target = api.getPeriodicNote(current.granularity, nextDate);
@@ -290,6 +303,7 @@ export const periodicBreadcrumbs: Patch = {
       const liveView = leaf.view;
       if (
         !isCurrentNavigation(leaf, state) ||
+        api !== getPeriodicNotesApi(plugin.app) ||
         !(liveView instanceof MarkdownView) ||
         liveView.file?.path !== state.expectedPath ||
         target === null
@@ -305,7 +319,12 @@ export const periodicBreadcrumbs: Patch = {
       state.expectedPath = target.path;
     };
 
-    const enqueueNavigation = (leaf: WorkspaceLeaf, sourcePath: string, direction: Direction): void => {
+    const enqueueNavigation = (
+      leaf: WorkspaceLeaf,
+      sourcePath: string,
+      direction: Direction,
+      createFrom?: string,
+    ): void => {
       if (disposed || !ctx.isEnabled()) return;
       let state = navigation.get(leaf);
       const livePath = leaf.view instanceof MarkdownView ? leaf.view.file?.path : undefined;
@@ -319,7 +338,7 @@ export const periodicBreadcrumbs: Patch = {
 
       const currentState = state;
       const next: Promise<void> = currentState.tail
-        .then(() => navigate(leaf, currentState, direction))
+        .then(() => navigate(leaf, currentState, direction, createFrom))
         .catch((error: unknown) => {
           if (!isCurrentNavigation(leaf, currentState)) return;
           console.error("Micropatches (periodic-breadcrumbs): navigation failed", error);
@@ -360,14 +379,8 @@ export const periodicBreadcrumbs: Patch = {
         next === null ? labelForDate(api, current, shiftedDate(current, 1)) : labelForDate(api, current, next.date);
       const kind = periodName(current);
       const canCreate = activeCalendarSetId(api) === current.calendarSet;
-      const renderState = [
-        current.filePath,
-        previousLabel,
-        previous === null,
-        nextLabel,
-        next === null,
-        canCreate,
-      ].join("\n");
+      const source = periodKey(current);
+      const renderState = [source, previousLabel, previous === null, nextLabel, next === null, canCreate].join("\n");
       if (
         container.getAttribute(STATE_ATTRIBUTE) === renderState &&
         container.querySelectorAll(`.${BUTTON_CLASS}`).length === 2
@@ -400,7 +413,7 @@ export const periodicBreadcrumbs: Patch = {
         nextTooltip,
         next === null && !canCreate,
         () => {
-          enqueueNavigation(leaf, current.filePath, "forwards");
+          enqueueNavigation(leaf, current.filePath, "forwards", next === null && canCreate ? source : undefined);
         },
       );
     };
@@ -411,9 +424,10 @@ export const periodicBreadcrumbs: Patch = {
     };
 
     const scheduleRefresh = (leaf?: WorkspaceLeaf | null): void => {
+      if (disposed || !ctx.isEnabled()) return;
       if (leaf === undefined || leaf === null) refreshAllPending = true;
       else pendingLeaves.add(leaf);
-      if (disposed || refreshFrame !== null) return;
+      if (refreshFrame !== null) return;
       const ownerWindow = plugin.app.workspace.containerEl.ownerDocument.defaultView ?? window;
       refreshFrame = ownerWindow.requestAnimationFrame(() => {
         // file-open fires before MarkdownView.file and the managed breadcrumb
@@ -430,39 +444,32 @@ export const periodicBreadcrumbs: Patch = {
     };
 
     const scheduleActiveLeaf = (): void => {
+      if (disposed || !ctx.isEnabled()) return;
       const activeView = plugin.app.workspace.getActiveViewOfType(MarkdownView);
       if (activeView !== null) scheduleRefresh(activeView.leaf);
     };
-    const scheduleIfPeriodic = (file: TAbstractFile, oldPath?: string): void => {
-      const api = getPeriodicNotesApi(plugin.app);
-      if (api === null) return;
-      if (
-        !(file instanceof TFile) ||
-        findConfiguredMetadata(api, file.path) !== null ||
-        (oldPath !== undefined && findConfiguredMetadata(api, oldPath) !== null)
-      ) {
-        configuredIndexes.clear();
-        scheduleRefresh();
-      }
-    };
-    const scheduleRename = (): void => {
+    // A resolve can remove a match or change its granularity. The new cache
+    // cannot tell us which old neighbor to drop. Coalesce bursts (including
+    // initial indexing) and rebuild only the indexes used by visible notes.
+    const invalidate = (): void => {
+      if (disposed || !ctx.isEnabled()) return;
       configuredIndexes.clear();
       scheduleRefresh();
     };
-    const scheduleResolvedPeriod = (_granularity: Granularity, file: TFile): void => {
-      const api = getPeriodicNotesApi(plugin.app);
-      if (api === null) return;
-      const resolved = findAllConfiguredMetadata(api, file.path);
-      if (resolved.length === 0) return;
-      const affectedIndexes = new Set(resolved.map(({ calendarSet, granularity }) => `${calendarSet}\n${granularity}`));
-      for (const key of affectedIndexes) configuredIndexes.delete(key);
-      plugin.app.workspace.iterateAllLeaves((leaf) => {
-        const view = leaf.view;
-        if (!(view instanceof MarkdownView) || view.file === null) return;
-        const current = findConfiguredMetadata(api, view.file.path);
-        if (current !== null && affectedIndexes.has(`${current.calendarSet}\n${current.granularity}`))
-          scheduleRefresh(leaf);
-      });
+
+    // Upstream may omit resolve on removal. Check our snapshot, since the
+    // provider can already have discarded the old path by the time we run.
+    const invalidateRemoved = (file: TAbstractFile, oldPath = file.path): void => {
+      if (!(file instanceof TFile)) {
+        invalidate();
+        return;
+      }
+      for (const notes of configuredIndexes.values()) {
+        if (notes.some((note) => note.filePath === oldPath)) {
+          invalidate();
+          return;
+        }
+      }
     };
 
     plugin.registerEvent(plugin.app.workspace.on("file-open", scheduleActiveLeaf));
@@ -472,17 +479,15 @@ export const periodicBreadcrumbs: Patch = {
         scheduleRefresh();
       }),
     );
-    plugin.registerEvent(plugin.app.vault.on("delete", scheduleIfPeriodic));
-    plugin.registerEvent(plugin.app.vault.on("rename", scheduleRename));
+    plugin.registerEvent(plugin.app.vault.on("delete", invalidateRemoved));
+    plugin.registerEvent(plugin.app.vault.on("rename", invalidateRemoved));
 
     const customEvents = plugin.app.workspace as unknown as CustomWorkspaceEvents;
-    plugin.registerEvent(customEvents.on("periodic-notes:resolve", scheduleResolvedPeriod));
-    plugin.registerEvent(
-      customEvents.on("periodic-notes:settings-updated", () => {
-        configuredIndexes.clear();
-        scheduleRefresh();
-      }),
-    );
+    plugin.registerEvent(customEvents.on("periodic-notes:resolve", invalidate));
+    plugin.registerEvent(customEvents.on("periodic-notes:settings-updated", invalidate));
+    const registry = (plugin.app as AppWithCommunityPlugins).plugins;
+    const providerChange = registry?.on?.("changed", invalidate);
+    if (providerChange) plugin.registerEvent(providerChange);
 
     plugin.app.workspace.onLayoutReady(() => {
       scheduleRefresh();
@@ -492,6 +497,7 @@ export const periodicBreadcrumbs: Patch = {
     return {
       cleanup: (): void => {
         disposed = true;
+        configuredIndexes.clear();
         refreshAllPending = false;
         pendingLeaves.clear();
         if (refreshFrame !== null) {
@@ -505,6 +511,7 @@ export const periodicBreadcrumbs: Patch = {
       },
       onToggle: (): void => {
         navigationGeneration += 1;
+        configuredIndexes.clear();
         refreshAll();
       },
     };
