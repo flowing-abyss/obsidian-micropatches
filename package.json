@@ -1,6 +1,6 @@
 {
   "name": "micropatches",
-  "version": "1.11.7",
+  "version": "1.11.8",
   "description": "Small, targeted fixes and quality of life tweaks.",
   "main": "main.js",
   "type": "module",
